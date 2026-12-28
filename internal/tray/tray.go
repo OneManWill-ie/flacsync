@@ -1,8 +1,12 @@
-// Package tray is the entire user interface: an icon, a disabled status line,
-// and four menu items. No windows, no GUI toolkit.
+// Package tray is the user interface: an icon, a warnings item that appears
+// when something needs attention, a disabled status line, and the menu
+// actions. It has no window toolkit of its own; the warnings report is an
+// HTML file the app opens in the browser.
 package tray
 
 import (
+	"fmt"
+
 	"github.com/getlantern/systray"
 
 	"flacsync/internal/icon"
@@ -17,6 +21,8 @@ type Actions struct {
 	Rescan func()
 	// Settings opens the folder pickers.
 	Settings func()
+	// ShowWarnings opens the warnings report.
+	ShowWarnings func()
 	// Quit shuts the engine down. Called on the systray exit path.
 	Quit func()
 }
@@ -39,8 +45,32 @@ func onReady(st *state.State, a Actions) {
 	systray.SetIcon(icon.Data())
 	systray.SetTooltip("FLAC \u2192 Opus sync engine")
 
+	mWarnings := systray.AddMenuItem("Warnings", "Problems the engine ran into")
+	mWarnings.Hide()
+
 	mStatus := systray.AddMenuItem(st.Status(), "Current engine state")
 	mStatus.Disable()
+
+	// The warnings item only shows up when there is something to report; the
+	// state manager pushes the count, the tray never has to poll.
+	updateWarnings := func(n int) {
+		switch {
+		case n <= 0:
+			mWarnings.Hide()
+		case n == 1:
+			mWarnings.SetTitle("1 warning")
+			mWarnings.Show()
+		default:
+			mWarnings.SetTitle(fmt.Sprintf("%d warnings", n))
+			mWarnings.Show()
+		}
+	}
+	updateWarnings(len(st.Warnings()))
+	go func() {
+		for n := range st.WarningUpdates() {
+			updateWarnings(n)
+		}
+	}()
 
 	systray.AddSeparator()
 	mPause := systray.AddMenuItem("Pause", "Stop starting new conversions")
@@ -79,6 +109,11 @@ func onReady(st *state.State, a Actions) {
 			case <-mSettings.ClickedCh:
 				if a.Settings != nil {
 					go a.Settings()
+				}
+
+			case <-mWarnings.ClickedCh:
+				if a.ShowWarnings != nil {
+					go a.ShowWarnings()
 				}
 
 			case <-mQuit.ClickedCh:

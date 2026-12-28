@@ -43,13 +43,19 @@ type State struct {
 	problem    string
 	closed     bool
 
-	updates chan string
-	last    string
+	updates     chan string
+	last        string
+	warnings    map[string]Warning
+	warnUpdates chan int
 }
 
-// New returns a State with a buffered, coalescing updates channel.
+// New returns a State with buffered, coalescing updates channels.
 func New() *State {
-	s := &State{updates: make(chan string, 1)}
+	s := &State{
+		updates:     make(chan string, 1),
+		warnUpdates: make(chan int, 1),
+		warnings:    make(map[string]Warning),
+	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }

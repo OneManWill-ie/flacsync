@@ -38,8 +38,17 @@ type Pool struct {
 	jobs chan job.Job
 	wg   sync.WaitGroup
 
+	// do performs one job. It is p.handle everywhere but in tests.
+	do func(context.Context, job.Job) error
+
 	mu       sync.Mutex
-	inflight map[string]struct{}
+	inflight map[string]*flight
+}
+
+// flight is what is known about a queued or running job.
+type flight struct {
+	running bool
+	again   bool // resubmitted after a worker had started reading its input
 }
 
 // New builds a pool sized by cfg.Workers. The encoder is resolved by the
@@ -51,7 +60,7 @@ func New(cfg config.Config, tool transcode.Tool, st *state.State, hashes *playli
 	writeCover := cfg.CoverArt == "folder" ||
 		(cfg.CoverArt == "auto" && !tool.EmbedsCoverArt())
 
-	return &Pool{
+	p := &Pool{
 		cfg:        cfg,
 		state:      st,
 		hashes:     hashes,
@@ -59,8 +68,10 @@ func New(cfg config.Config, tool transcode.Tool, st *state.State, hashes *playli
 		tool:       tool,
 		writeCover: writeCover,
 		jobs:       make(chan job.Job, queueDepth),
-		inflight:   make(map[string]struct{}),
+		inflight:   make(map[string]*flight),
 	}
+	p.do = p.handle
+	return p
 }
 
 // Start launches the workers. They run until ctx is cancelled.
@@ -84,18 +95,21 @@ func (p *Pool) Start(ctx context.Context) {
 // Wait blocks until every worker has returned.
 func (p *Pool) Wait() { p.wg.Wait() }
 
-// Submit queues a job. A job identical to one already queued or running is
-// dropped, which is what keeps a burst of filesystem events from transcoding
-// the same track several times over.
+// Submit queues a job. A job identical to one still waiting is dropped, which
+// is what keeps a burst of filesystem events from transcoding the same track
+// several times over. One identical to a running job makes that job run once
+// more when it finishes: the file may have changed after it was read, and the
+// output would be newer than the change, so no later scan would notice.
 func (p *Pool) Submit(ctx context.Context, j job.Job) {
 	key := j.Key()
 
 	p.mu.Lock()
-	if _, dup := p.inflight[key]; dup {
+	if f, dup := p.inflight[key]; dup {
+		f.again = f.running
 		p.mu.Unlock()
 		return
 	}
-	p.inflight[key] = struct{}{}
+	p.inflight[key] = &flight{}
 	p.mu.Unlock()
 
 	p.state.Enqueue(1)
@@ -114,6 +128,28 @@ func (p *Pool) release(key string) {
 	p.mu.Unlock()
 }
 
+// started marks a job as reading its input from here on.
+func (p *Pool) started(key string) {
+	p.mu.Lock()
+	p.inflight[key].running = true
+	p.mu.Unlock()
+}
+
+// finished releases a job, unless it was resubmitted while it ran, in which
+// case it reports true and the caller runs it again.
+func (p *Pool) finished(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	f := p.inflight[key]
+	if f.again {
+		f.running, f.again = false, false
+		return true
+	}
+	delete(p.inflight, key)
+	return false
+}
+
 func (p *Pool) run(ctx context.Context, id int) {
 	defer p.wg.Done()
 
@@ -122,24 +158,38 @@ func (p *Pool) run(ctx context.Context, id int) {
 		case <-ctx.Done():
 			return
 		case j := <-p.jobs:
-			// Park here rather than at the channel read, so the queue keeps
-			// draining into the workers and the "left" count stays honest.
-			if err := p.state.WaitWhilePaused(ctx); err != nil {
-				p.release(j.Key())
-				p.state.Cancel(1)
-				return
-			}
-
-			p.state.Begin()
-			err := p.handle(ctx, j)
-			p.release(j.Key())
-			p.state.Complete(err)
-
-			if err != nil && !errors.Is(err, context.Canceled) {
-				p.logger.Printf("worker %d: %v", id, err)
+			// The rerun happens here rather than through the channel, which a
+			// worker must never block on.
+			for p.runOne(ctx, id, j) {
+				p.state.Enqueue(1)
 			}
 		}
 	}
+}
+
+// runOne performs one queued job and reports whether it has to run again.
+func (p *Pool) runOne(ctx context.Context, id int, j job.Job) bool {
+	// Park here rather than at the channel read, so the queue keeps draining
+	// into the workers and the "left" count stays honest.
+	if err := p.state.WaitWhilePaused(ctx); err != nil {
+		p.release(j.Key())
+		p.state.Cancel(1)
+		return false
+	}
+
+	p.state.Begin()
+	p.started(j.Key())
+	err := p.do(ctx, j)
+	p.state.Complete(err)
+
+	if err != nil && !errors.Is(err, context.Canceled) {
+		p.logger.Printf("worker %d: %v", id, err)
+		p.state.Warn(state.WarnJob, jobPath(j), oneLine(err.Error()))
+	} else if err == nil {
+		// A file that finally converts is no longer a problem.
+		p.state.ClearPath(jobPath(j))
+	}
+	return p.finished(j.Key())
 }
 
 func (p *Pool) handle(ctx context.Context, j job.Job) error {
@@ -235,5 +285,26 @@ func (p *Pool) mapping(d job.Direction) playlist.Mapping {
 	if d == job.ToDesktop {
 		return toMobile.Invert()
 	}
+	toMobile.KeepSpelling = true
 	return toMobile
+}
+
+// jobPath names the file a warning is about, whichever side of the job it is
+// on.
+func jobPath(j job.Job) string {
+	if j.Src != "" {
+		return j.Src
+	}
+	return j.Dst
+}
+
+// oneLine flattens an error message for a table cell and keeps it short
+// enough to read.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	const maxLen = 300
+	if len(s) > maxLen {
+		s = s[:maxLen] + "..."
+	}
+	return s
 }

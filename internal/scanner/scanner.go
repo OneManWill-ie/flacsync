@@ -3,6 +3,7 @@
 package scanner
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"flacsync/internal/media"
 	"flacsync/internal/paths"
 	"flacsync/internal/playlist"
+	"flacsync/internal/transcode"
 )
 
 // skew is the slack allowed when comparing modification times across the two
@@ -28,26 +30,37 @@ type Stats struct {
 	Playlists int
 }
 
+// Skipped is a file that looks like a lossless source by extension but does
+// not hold lossless audio, so the engine leaves it alone.
+type Skipped struct {
+	Path  string
+	Codec string
+}
+
 // Result is the work a scan produced.
 type Result struct {
-	Jobs  []job.Job
-	Stats Stats
+	Jobs []job.Job
+	// Skipped lists non-lossless files found in the lossless library. They
+	// are deliberately not converted.
+	Skipped []Skipped
+	Stats   Stats
 }
 
 // Scan walks all four roots and returns the jobs needed to bring the mirror
 // back in line with the source.
-func Scan(cfg config.Config) (Result, error) {
+func Scan(ctx context.Context, cfg config.Config) (Result, error) {
 	if err := cfg.Validate(); err != nil {
 		return Result{}, err
 	}
 
 	var res Result
 
-	audio, err := scanAudio(cfg, &res.Stats)
+	audio, skipped, err := scanAudio(ctx, cfg, &res.Stats)
 	if err != nil {
 		return res, err
 	}
 	res.Jobs = append(res.Jobs, audio...)
+	res.Skipped = skipped
 
 	lists, err := scanPlaylists(cfg, &res.Stats)
 	if err != nil {
@@ -60,9 +73,12 @@ func Scan(cfg config.Config) (Result, error) {
 
 // scanAudio compares _lossless against _lossy_opus in both directions:
 // missing or stale .opus files are queued for conversion, and orphaned .opus
-// files whose .flac source is gone are queued for pruning.
-func scanAudio(cfg config.Config, stats *Stats) ([]job.Job, error) {
+// files whose source is gone are queued for pruning. Files that merely have a
+// lossless extension but hold lossy audio are reported instead, never
+// converted.
+func scanAudio(ctx context.Context, cfg config.Config, stats *Stats) ([]job.Job, []Skipped, error) {
 	var jobs []job.Job
+	var skipped []Skipped
 
 	err := paths.WalkFiles(cfg.LosslessDir, func(p string, d fs.DirEntry) error {
 		if !media.IsLossless(p) {
@@ -94,12 +110,17 @@ func scanAudio(cfg config.Config, stats *Stats) ([]job.Job, error) {
 			return nil
 		}
 
+		if codec, ok := transcode.LossySource(ctx, cfg.FFmpegPath, p); ok {
+			skipped = append(skipped, Skipped{Path: p, Codec: codec})
+			return nil
+		}
+
 		jobs = append(jobs, job.Job{Kind: job.Convert, Src: p, Dst: dst, Root: cfg.LossyDir})
 		stats.Converts++
 		return nil
 	})
 	if err != nil {
-		return jobs, err
+		return jobs, skipped, err
 	}
 
 	err = paths.WalkFiles(cfg.LossyDir, func(p string, d fs.DirEntry) error {
@@ -114,7 +135,7 @@ func scanAudio(cfg config.Config, stats *Stats) ([]job.Job, error) {
 		return nil
 	})
 
-	return jobs, err
+	return jobs, skipped, err
 }
 
 // scanPlaylists diffs the two playlist folders in both directions. Whichever

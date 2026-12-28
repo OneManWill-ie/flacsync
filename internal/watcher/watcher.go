@@ -1,15 +1,17 @@
-// Package watcher wraps fsnotify with the three things the raw API does not
-// give you: recursive watches, debouncing, and knowing which library root an
-// event belongs to.
+// Package watcher adds the three things raw file notifications do not give
+// you: whole-tree watches, debouncing, and knowing which library root an event
+// belongs to.
 package watcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,30 +67,43 @@ type pending struct {
 // Watcher fans filesystem events from all four roots into a single channel.
 type Watcher struct {
 	cfg      config.Config
-	fsw      *fsnotify.Watcher
+	src      source
 	logger   *log.Logger
 	debounce time.Duration
 
-	events chan Event
-	done   chan struct{}
+	events   chan Event
+	overflow chan struct{}
+	done     chan struct{}
 
 	mu     sync.Mutex
 	timers map[string]*pending
+	lost   *time.Timer // pending Overflow signal
 	closed bool
 }
 
-// New creates the underlying fsnotify watcher. Call Run to start delivering.
+// source delivers raw notifications for whole directory trees. How it does so
+// differs by platform; see source_windows.go and source_other.go.
+type source interface {
+	watchTree(dir string) error   // a configured root
+	watchNewDir(dir string) error // a folder that appeared inside one
+	events() <-chan fsnotify.Event
+	errors() <-chan error
+	close() error
+}
+
+// New creates the underlying watcher. Call Run to start delivering.
 func New(cfg config.Config, logger *log.Logger) (*Watcher, error) {
-	fsw, err := fsnotify.NewWatcher()
+	src, err := newSource(logger)
 	if err != nil {
-		return nil, fmt.Errorf("create fsnotify watcher: %w", err)
+		return nil, fmt.Errorf("create watcher: %w", err)
 	}
 	return &Watcher{
 		cfg:      cfg,
-		fsw:      fsw,
+		src:      src,
 		logger:   logger,
 		debounce: cfg.Debounce(),
 		events:   make(chan Event, 256),
+		overflow: make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		timers:   make(map[string]*pending),
 	}, nil
@@ -98,10 +113,14 @@ func New(cfg config.Config, logger *log.Logger) (*Watcher, error) {
 // select on it together with their own context.
 func (w *Watcher) Events() <-chan Event { return w.events }
 
+// Overflow fires when notifications were lost, so only a full diff can tell
+// what changed.
+func (w *Watcher) Overflow() <-chan struct{} { return w.overflow }
+
 // Run watches all four roots until ctx is cancelled.
 func (w *Watcher) Run(ctx context.Context) error {
 	for _, root := range w.cfg.Dirs() {
-		if err := w.addRecursive(root); err != nil {
+		if err := w.src.watchTree(root); err != nil {
 			w.logger.Printf("watch %s: %v", root, err)
 		}
 	}
@@ -111,17 +130,20 @@ func (w *Watcher) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 
-		case ev, ok := <-w.fsw.Events:
+		case ev, ok := <-w.src.events():
 			if !ok {
 				return nil
 			}
 			w.handle(ev)
 
-		case err, ok := <-w.fsw.Errors:
+		case err, ok := <-w.src.errors():
 			if !ok {
 				return nil
 			}
 			w.logger.Printf("watcher: %v", err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.overflowed()
+			}
 		}
 	}
 }
@@ -138,44 +160,95 @@ func (w *Watcher) Close() error {
 		p.timer.Stop()
 	}
 	w.timers = make(map[string]*pending)
+	if w.lost != nil {
+		w.lost.Stop()
+	}
 	w.mu.Unlock()
 
 	close(w.done)
-	return w.fsw.Close()
+	return w.src.close()
 }
 
 // handle applies the ignore rules, keeps the watch set up to date as folders
 // appear, and hands everything else to the debouncer.
 func (w *Watcher) handle(ev fsnotify.Event) {
 	name := filepath.Clean(ev.Name)
-	base := filepath.Base(name)
-
-	// Syncthing writes each incoming file to a scratch name and renames it
-	// into place, and ffmpeg stages through .tmp. Reacting to either would
-	// mean transcoding a half-transferred file.
-	if paths.IsTemp(base) || paths.SkipDir(base) {
-		return
-	}
 
 	root := w.rootOf(name)
-	if root == RootUnknown {
+	if root == RootUnknown || w.ignored(root, name) {
 		return
 	}
 
-	if ev.Has(fsnotify.Create) {
-		if info, err := os.Stat(name); err == nil && info.IsDir() {
-			// A whole album can land at once. Watch the new folder, then
-			// replay whatever is already inside it, because those files were
-			// created before the watch existed.
-			if err := w.addRecursive(name); err != nil {
+	if info, err := os.Stat(name); err == nil && info.IsDir() {
+		// A whole album can land at once. Watch the new folder, then replay
+		// whatever is already inside it, because those files may never be
+		// reported on their own. Any other change to a folder says nothing:
+		// its files report themselves.
+		if ev.Has(fsnotify.Create) {
+			if err := w.src.watchNewDir(name); err != nil {
 				w.logger.Printf("watch %s: %v", name, err)
 			}
 			w.replay(name, root)
-			return
 		}
+		return
 	}
 
 	w.schedule(name, root, ev.Op)
+}
+
+// ignored reports whether a path is scratch output or sits in a folder the
+// engine never looks at. Syncthing writes each incoming file to a scratch name
+// and renames it into place, and keeps old versions under .stversions; reacting
+// to either would mean transcoding a half-transferred or retired file.
+func (w *Watcher) ignored(root Root, p string) bool {
+	if paths.IsTemp(filepath.Base(p)) {
+		return true
+	}
+	rel, err := paths.Rel(w.dirOf(root), p)
+	if err != nil {
+		return true
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if paths.SkipDir(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watcher) dirOf(root Root) string {
+	switch root {
+	case RootLossless:
+		return w.cfg.LosslessDir
+	case RootLossy:
+		return w.cfg.LossyDir
+	case RootPlaylists:
+		return w.cfg.PlaylistsDir
+	case RootMobilePlaylists:
+		return w.cfg.MobilePlaylistsDir
+	}
+	return ""
+}
+
+// overflowed arranges one Overflow signal once the burst that caused it has
+// been quiet for the debounce period.
+func (w *Watcher) overflowed() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return
+	}
+	if w.lost != nil {
+		w.lost.Reset(w.debounce)
+		return
+	}
+	w.lost = time.AfterFunc(w.debounce, func() {
+		select {
+		case w.overflow <- struct{}{}:
+		default:
+		}
+	})
 }
 
 // schedule starts or extends the quiet period for a path. Editors and
@@ -220,25 +293,6 @@ func (w *Watcher) fire(path string) {
 func (w *Watcher) replay(dir string, root Root) {
 	_ = paths.WalkFiles(dir, func(p string, d fs.DirEntry) error {
 		w.schedule(p, root, fsnotify.Create)
-		return nil
-	})
-}
-
-// addRecursive registers dir and every subdirectory under it.
-func (w *Watcher) addRecursive(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if !d.IsDir() {
-			return nil
-		}
-		if p != filepath.Clean(dir) && paths.SkipDir(d.Name()) {
-			return filepath.SkipDir
-		}
-		if err := w.fsw.Add(p); err != nil {
-			w.logger.Printf("watch %s: %v", p, err)
-		}
 		return nil
 	})
 }

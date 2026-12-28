@@ -87,10 +87,11 @@ func main() {
 
 	// Blocks until the user picks Quit; the exit callback runs Shutdown.
 	tray.Run(app.st, tray.Actions{
-		TogglePause: app.TogglePause,
-		Rescan:      app.Rescan,
-		Settings:    app.Settings,
-		Quit:        app.Shutdown,
+		TogglePause:  app.TogglePause,
+		Rescan:       app.Rescan,
+		Settings:     app.Settings,
+		ShowWarnings: app.ShowWarnings,
+		Quit:         app.Shutdown,
 	})
 }
 

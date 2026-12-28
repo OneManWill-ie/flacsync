@@ -85,7 +85,8 @@ with `-H=windowsgui` have no stderr at all, so they write to `flacsync.log`
 beside `config.json` automatically; `-log` selects a different file anywhere.
 When no encoder is found the tray shows `Status: Encoder unavailable` and
 nothing is queued; install opusenc and save the settings (or restart the app)
-to retry.
+to retry. The tray also shows a `Warnings` item whenever there is something
+to report; clicking it opens the report described under **Warnings** below.
 
 ### Start Automatically on Windows
 
@@ -141,7 +142,7 @@ internal/config            config.json load/save/validate
 internal/state             counters, pause flag, status channel  (Module A)
 internal/tray              systray menu                          (Module B)
 internal/scanner           boot-time diff of both libraries      (Module C)
-internal/watcher           fsnotify + recursive + debounce        (Module D)
+internal/watcher           whole-tree watch + debounce            (Module D)
 internal/worker            worker pool                           (Module E)
 internal/playlist          M3U translation + SHA256 loop guard   (Module F)
 internal/transcode         ffmpeg/opusenc command lines
@@ -167,8 +168,15 @@ gone is deleted, and any directories that leaves empty are removed.
 
 **Watching.** Every root is watched recursively; new subdirectories are picked
 up as they appear, and the files already inside them are replayed (an album can
-land all at once before the watch exists). Events are debounced for two seconds
-because editors and Syncthing both emit a burst of writes per file.
+land all at once). Events are debounced for two seconds because editors and
+Syncthing both emit a burst of writes per file. A folder that is renamed, moved
+or deleted takes its mirrored files with it. On Windows one handle per root
+covers the whole tree, so folders inside the libraries stay renamable while the
+engine runs. If Windows reports that notifications were lost, the engine
+rescans.
+
+A change to a file that is being converted at that moment makes it convert
+again when it finishes.
 
 **Ignored files.** Anything ending in `.tmp` or `~`, plus `.syncthing.*`,
 `~syncthing~*`, and the `.stfolder` / `.stversions` trees. Our own output is
@@ -178,6 +186,13 @@ visible and never triggers work.
 **Pausing.** Workers park in `sync.Cond.Wait` between jobs rather than polling.
 The job in flight finishes; the queue is preserved.
 
+**Warnings.** Problems worth a look — a lossy file wearing a lossless
+extension, or a conversion that failed — are counted above the status line in
+the tray. Clicking opens `warnings.html`, written beside `config.json`, in the
+default browser: one row per problem with the file, the reason and the time.
+A rescan replaces the skipped-source warnings with what it finds now, and a
+file that converts clears its own.
+
 **Loop prevention.** Every playlist the engine writes has its SHA256 recorded,
 along with the source it was translated from. When a watcher event arrives, the
 file is hashed and compared: a match means this is our own write coming back
@@ -186,19 +201,34 @@ Translation is also idempotent, so even if a hash is missed the two sides
 converge instead of oscillating.
 
 **Playlist entries.** Rewritten relative to the playlist's own location with
-forward slashes. Four entry forms are understood: relative to the playlist
-file, relative to the music root, a foreign absolute path such as
-`/storage/emulated/0/Music/…` or `/sdcard/Music/…` (matched by its trailing
-components), and a Windows path with backslashes, including UNC shares — which
-matters when the engine runs on Linux and the playlist came from a Windows
-player. An entry that cannot be placed inside the library keeps its shape but
-still gets the right extension, and stream URLs pass through untouched.
+forward slashes. The rule: an entry is only translated between the two paired
+folders (lossless and Opus mirror), and only to the twin with the same folders
+and name. A lossless source becomes `.opus` on the mobile side; coming back, an
+`.opus` entry maps to whichever lossless twin (`.flac`, `.m4a`, …) actually
+exists on the desktop.
 
-No list of known path prefixes is needed: a candidate only wins when the file
-it points at is really there, so a wrong guess cannot silently invent a path.
-Entries ending in any source extension are rewritten to `.opus` on the mobile
-side; coming back, an `.opus` entry maps to whichever lossless twin (`.flac`,
-`.m4a`, …) actually exists on the desktop.
+Every other entry keeps naming the same file. An MP3 from a third folder stays
+that MP3, even when the same song exists in the lossless library; only the way
+the path is written changes. Folders are never dropped from a path to find a
+look-alike somewhere else, and a missing file is not swapped for one with the
+same name.
+
+Understood forms: relative to the playlist file, relative to the music root or
+to the source library, a path from another device such as
+`primary/Music/…`, `/storage/emulated/0/Music/…` or `/sdcard/Music/…`, and a
+Windows path with backslashes, including UNC shares. A foreign path is placed by
+the managed folder name in it, or else by what follows `Music`. An entry that
+cannot be placed is left as written, and stream URLs pass through untouched.
+
+A stale extension left by an older translation is repaired to a file of the same
+name in the same folder. That applies only to the extensions the engine itself
+writes, so an `.mp3` entry is never changed.
+
+**Unchanged playlists are not rewritten.** A write with nothing new in it can
+still collide, in Syncthing, with an edit that has not arrived yet. The phone's
+copy is left alone whenever it already names the same files, even if its paths
+are written differently; the desktop copy is always brought to relative paths.
+Syncthing conflict copies (`*.sync-conflict-*`) are not synced as playlists.
 
 **Playlist file names are never changed.** The two sides are paired by relative
 path, so renaming `My Playlist.m3u` to `my_playlist.m3u8` during translation
@@ -244,5 +274,6 @@ go test ./...
 ```
 
 Covers playlist translation across the entry forms and extension sets
-(m4a ↔ opus both ways), the lossless-extension preference rules, and path
-mapping.
+(m4a ↔ opus both ways), the lossless-extension preference rules, codec
+probing, the warnings store and report rendering, and the worker failure
+path.

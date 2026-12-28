@@ -80,3 +80,29 @@ func TestOpusPathSwapsAnyLosslessExtension(t *testing.T) {
 		t.Fatalf("OpusPath = %q, want %q", got, want)
 	}
 }
+
+func TestOpusPathKeepsSameNamedSongsApart(t *testing.T) {
+	srcRoot := t.TempDir()
+	dstRoot := t.TempDir()
+	first := filepath.Join(srcRoot, "ArtistA", "First", "01 Intro.flac")
+	second := filepath.Join(srcRoot, "ArtistB", "Second", "01 Intro.flac")
+
+	gotFirst, err := OpusPath(srcRoot, dstRoot, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSecond, err := OpusPath(srcRoot, dstRoot, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if gotFirst != filepath.Join(dstRoot, "ArtistA", "First", "01 Intro.opus") {
+		t.Fatalf("first OpusPath = %q", gotFirst)
+	}
+	if gotSecond != filepath.Join(dstRoot, "ArtistB", "Second", "01 Intro.opus") {
+		t.Fatalf("second OpusPath = %q", gotSecond)
+	}
+	if gotFirst == gotSecond {
+		t.Fatalf("same-named songs collapsed to %q", gotFirst)
+	}
+}

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/sqweek/dialog"
@@ -168,11 +171,15 @@ func (a *App) run(ctx context.Context, cfg config.Config, tool transcode.Tool, r
 		case <-rescan:
 			a.fullScan(ctx, cfg, pool)
 
+		case <-w.Overflow():
+			a.logger.Print("file notifications were lost, rescanning")
+			a.fullScan(ctx, cfg, pool)
+
 		case ev := <-w.Events():
 			if a.verbose {
 				a.logger.Printf("event: %s", ev)
 			}
-			for _, j := range a.jobsFor(cfg, ev) {
+			for _, j := range a.jobsFor(ctx, cfg, ev) {
 				if a.verbose {
 					a.logger.Printf("queue: %s", j)
 				}
@@ -183,13 +190,28 @@ func (a *App) run(ctx context.Context, cfg config.Config, tool transcode.Tool, r
 }
 
 func (a *App) fullScan(ctx context.Context, cfg config.Config, pool *worker.Pool) {
-	res, err := scanner.Scan(cfg)
+	res, err := scanner.Scan(ctx, cfg)
 	if err != nil {
 		a.logger.Printf("scan: %v", err)
 		return
 	}
-	a.logger.Printf("scan: %d to convert, %d to prune, %d playlists",
-		res.Stats.Converts, res.Stats.Deletes, res.Stats.Playlists)
+	a.logger.Printf("scan: %d to convert, %d to prune, %d playlists, %d skipped",
+		res.Stats.Converts, res.Stats.Deletes, res.Stats.Playlists, len(res.Skipped))
+
+	// Refresh the tray warnings: this scan's findings replace the previous
+	// scan's, while job failures keep their own entries.
+	a.st.ClearSource(state.WarnLibrary)
+	for _, s := range res.Skipped {
+		a.st.Warn(state.WarnLibrary, s.Path, s.Codec+" is not lossless")
+	}
+	for i, s := range res.Skipped {
+		if i < 3 || a.verbose {
+			a.logger.Printf("skipping non-lossless source: %s (%s)", s.Path, s.Codec)
+		}
+	}
+	if len(res.Skipped) > 3 && !a.verbose {
+		a.logger.Printf("... and %d more non-lossless file(s)", len(res.Skipped)-3)
+	}
 
 	for _, j := range res.Jobs {
 		if ctx.Err() != nil {
@@ -201,12 +223,12 @@ func (a *App) fullScan(ctx context.Context, cfg config.Config, pool *worker.Pool
 
 // jobsFor turns one debounced filesystem event into zero or more jobs. This is
 // the only place that knows what each library root means.
-func (a *App) jobsFor(cfg config.Config, ev watcher.Event) []job.Job {
+func (a *App) jobsFor(ctx context.Context, cfg config.Config, ev watcher.Event) []job.Job {
 	switch ev.Root {
 	case watcher.RootLossless:
-		return a.losslessJobs(cfg, ev.Path)
+		return a.losslessJobs(ctx, cfg, ev.Path)
 	case watcher.RootLossy:
-		return a.lossyJobs(cfg, ev.Path)
+		return a.lossyJobs(ctx, cfg, ev.Path)
 	case watcher.RootPlaylists:
 		return a.playlistJobs(ev.Path, cfg.PlaylistsDir, cfg.MobilePlaylistsDir, job.ToMobile)
 	case watcher.RootMobilePlaylists:
@@ -217,7 +239,10 @@ func (a *App) jobsFor(cfg config.Config, ev watcher.Event) []job.Job {
 
 // losslessJobs: a lossless source appeared or changed, so (re)encode it; a
 // source vanished, so drop its Opus twin unless another format still owns it.
-func (a *App) losslessJobs(cfg config.Config, path string) []job.Job {
+func (a *App) losslessJobs(ctx context.Context, cfg config.Config, path string) []job.Job {
+	if mirror, ok := goneFolder(cfg.LosslessDir, cfg.LossyDir, path); ok {
+		return orphanJobs(cfg, mirror)
+	}
 	if !media.IsLossless(path) {
 		return nil
 	}
@@ -227,6 +252,7 @@ func (a *App) losslessJobs(cfg config.Config, path string) []job.Job {
 	}
 
 	if !paths.Exists(path) {
+		a.st.ClearPath(path)
 		// Only drop the twin when no other lossless file replaced it: a
 		// deleted song.flac must not take the mirror with it while
 		// song.m4a is still there.
@@ -241,12 +267,72 @@ func (a *App) losslessJobs(cfg config.Config, path string) []job.Job {
 	if media.PreferredSource(cfg.LosslessDir, path) != path {
 		return nil
 	}
+
+	// A lossy file wearing a lossless extension must not be re-encoded; say
+	// so instead of silently adding another lossy generation.
+	if codec, ok := transcode.LossySource(ctx, cfg.FFmpegPath, path); ok {
+		a.st.Warn(state.WarnLibrary, path, codec+" is not lossless")
+		a.logger.Printf("ignoring %s: %s is not lossless (move it out of the lossless library)", path, codec)
+		return nil
+	}
 	return []job.Job{{Kind: job.Convert, Src: path, Dst: dst, Root: cfg.LossyDir}}
+}
+
+// goneFolder reports whether path, under root, was a folder that has since been
+// renamed, moved or deleted, and returns its counterpart under other. A folder
+// that leaves in one piece is reported as a single event with nothing for the
+// files inside it. The root itself going missing - an unplugged drive - never
+// counts.
+func goneFolder(root, other, path string) (string, bool) {
+	rel, err := paths.Rel(root, path)
+	if err != nil || rel == "." || paths.Exists(path) || !isDir(root) {
+		return "", false
+	}
+	twin := filepath.Join(other, rel)
+	return twin, isDir(twin)
+}
+
+func isDir(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+// orphanJobs prunes every mirrored file under dir whose source is gone.
+func orphanJobs(cfg config.Config, dir string) []job.Job {
+	var jobs []job.Job
+	_ = paths.WalkFiles(dir, func(p string, _ fs.DirEntry) error {
+		if !media.IsOpus(p) {
+			return nil
+		}
+		if _, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, p); !ok {
+			jobs = append(jobs, job.Job{Kind: job.Delete, Dst: p, Root: cfg.LossyDir})
+		}
+		return nil
+	})
+	return jobs
+}
+
+// missingJobs re-encodes every source under dir that has no mirrored file.
+func (a *App) missingJobs(ctx context.Context, cfg config.Config, dir string) []job.Job {
+	var jobs []job.Job
+	_ = paths.WalkFiles(dir, func(p string, _ fs.DirEntry) error {
+		if !media.IsLossless(p) {
+			return nil
+		}
+		if dst, err := media.OpusPath(cfg.LosslessDir, cfg.LossyDir, p); err == nil && !paths.Exists(dst) {
+			jobs = append(jobs, a.losslessJobs(ctx, cfg, p)...)
+		}
+		return nil
+	})
+	return jobs
 }
 
 // lossyJobs handles tampering with the mirror: a deleted .opus whose source
 // still exists is re-encoded, and an .opus with no source is pruned.
-func (a *App) lossyJobs(cfg config.Config, path string) []job.Job {
+func (a *App) lossyJobs(ctx context.Context, cfg config.Config, path string) []job.Job {
+	if sources, ok := goneFolder(cfg.LossyDir, cfg.LosslessDir, path); ok {
+		return a.missingJobs(ctx, cfg, sources)
+	}
 	if !media.IsOpus(path) {
 		return nil
 	}
