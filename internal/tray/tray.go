@@ -17,6 +17,11 @@ import (
 type Actions struct {
 	// TogglePause flips the pause flag and returns the new value.
 	TogglePause func() bool
+	// PhoneSync says whether phone edits are being written into the lossless
+	// library when the tray opens; TogglePhoneSync flips it and returns the
+	// new value.
+	PhoneSync       bool
+	TogglePhoneSync func() bool
 	// Rescan triggers a full diff of both libraries.
 	Rescan func()
 	// Settings opens the folder pickers.
@@ -75,6 +80,8 @@ func onReady(st *state.State, a Actions) {
 	systray.AddSeparator()
 	mPause := systray.AddMenuItem("Pause", "Stop starting new conversions")
 	mRescan := systray.AddMenuItem("Rescan library", "Diff both libraries now")
+	mPhone := systray.AddMenuItemCheckbox("Copy phone edits to lossless",
+		"Write ratings, titles and lyrics changed on the phone into the lossless library", a.PhoneSync)
 	mSettings := systray.AddMenuItem("Settings\u2026", "Choose the four library folders")
 
 	systray.AddSeparator()
@@ -99,6 +106,16 @@ func onReady(st *state.State, a Actions) {
 					mPause.SetTitle("Resume")
 				} else {
 					mPause.SetTitle("Pause")
+				}
+
+			case <-mPhone.ClickedCh:
+				if a.TogglePhoneSync == nil {
+					continue
+				}
+				if a.TogglePhoneSync() {
+					mPhone.Check()
+				} else {
+					mPhone.Uncheck()
 				}
 
 			case <-mRescan.ClickedCh:

@@ -16,7 +16,7 @@ import (
 
 func TestRunRecordsFailureWarning(t *testing.T) {
 	st := state.New()
-	pool := New(config.Config{Workers: 1}, transcode.Opusenc, st, playlist.NewHashStore(), log.New(io.Discard, "", 0))
+	pool := New(config.Config{Workers: 1}, transcode.Opusenc, st, playlist.NewHashStore(), nil, log.New(io.Discard, "", 0))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	pool.Start(ctx)

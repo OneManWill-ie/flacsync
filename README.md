@@ -124,14 +124,17 @@ Linux, `~/Library/Application Support/flacsync/` on macOS,
   "encoder": "auto",
   "ffmpeg_path": "ffmpeg",
   "opusenc_path": "opusenc",
-  "cover_art": "auto"
+  "cover_art": "auto",
+  "phone_sync": false,
+  "phone_tags": ["RATING", "TRANSLATEDTITLE", "LYRICS", "UNSYNCEDLYRICS",
+                 "UNSYNCED LYRICS", "SYNCEDLYRICS", "SYNCED LYRICS"]
 }
 ```
 
 `workers` defaults to half the CPU count, leaving headroom for everything else
 on the machine. `encoder` is `auto`, `ffmpeg` or `opusenc`; `auto` means
 opusenc and errors if it is missing. `cover_art` is `auto`, `folder` or
-`none`.
+`none`. `phone_sync` and `phone_tags` are described under **Phone edits**.
 
 ## Layout
 
@@ -146,6 +149,8 @@ internal/watcher           whole-tree watch + debounce            (Module D)
 internal/worker            worker pool                           (Module E)
 internal/playlist          M3U translation + SHA256 loop guard   (Module F)
 internal/transcode         ffmpeg/opusenc command lines
+internal/phonesync         phone edits back into the library
+internal/tags              Vorbis comments: read Opus and FLAC, write FLAC
 internal/media             lossless extensions -> Opus mapping
 internal/paths             mirror path mapping, ignore rules
 internal/job               the unit of work
@@ -192,6 +197,37 @@ the tray. Clicking opens `warnings.html`, written beside `config.json`, in the
 default browser: one row per problem with the file, the reason and the time.
 A rescan replaces the skipped-source warnings with what it finds now, and a
 file that converts clears its own.
+
+**Phone edits.** A few things changed on the phone are carried back to the
+lossless library: the tags listed in `phone_tags` (ratings, translated titles
+and lyrics by default; add yours if your player saves lyrics under another
+name) and lyrics files named like a track (`.lrc`, `.elrc`, `.txt`).
+
+Writing into the library is **off** until **Copy phone edits to lossless** is
+ticked in the tray (`phone_sync` in the config). While it is off the library is
+only read, and edits wait in the mirror until it is turned on. Lyrics files
+already in the library are copied to the mirror either way.
+
+- Nothing in the lossless library is ever deleted. An Opus or lyrics file
+  deleted on the phone is put back. A lyrics file deleted in the library is
+  deleted from the mirror, and a track deleted there takes its mirrored lyrics
+  with it.
+- Clearing a tag on the phone clears it in the FLAC.
+- Changes are told apart by what each conversion wrote, so a PC retag is not
+  undone by a phone copy that has not caught up. If the same value changed on
+  both sides, the file saved last wins. A track with no history yet only gains
+  values, never loses them.
+- Whatever is replaced or cleared is saved first, in `replaced/` beside
+  `config.json`. Nothing there is cleared out automatically. The history itself
+  is `phonesync.json` in the same folder.
+- A FLAC is rewritten as a new file beside the old one, checked (same audio
+  bytes, the intended tags) and then renamed over it. Its other metadata blocks
+  are kept. It is not encoded again for that.
+- Tags are only written to FLAC sources. Lyrics files work for every format.
+- A Syncthing conflict copy of an Opus file is searched for edits before it is
+  removed.
+- While the switch is off, a track that is retagged on the PC is still encoded
+  again; the phone's unsaved values for it go to `replaced/`.
 
 **Loop prevention.** Every playlist the engine writes has its SHA256 recorded,
 along with the source it was translated from. When a watcher event arrives, the
@@ -256,12 +292,13 @@ forever. Normalise names once on the desktop side instead.
 - **Sidecar covers are cleaned up.** When the last track in a mirrored folder
   is deleted, any `cover.jpg` / `folder.jpg` left beside it goes too, otherwise
   it would keep empty album folders alive forever.
-- **Modification times drive the audio diff.** A re-tagged source is re-encoded.
-  Restoring old files from a backup that preserves timestamps will not trigger
-  one; use **Rescan library** after deleting the stale Opus if that happens.
-- **Manual edits in the Opus mirror are ignored.** Delete an `.opus` whose
+- **Size and modification time drive the audio diff.** A source that differs
+  from what its Opus file was made from is re-encoded. For a track with no
+  history yet, only a source newer than its Opus file is.
+- **The mirror is derived state, not a second library.** Delete an `.opus` whose
   source still exists and it is re-encoded; add one with no source and it is
-  pruned. The mirror is derived state, not a second library.
+  pruned. Apart from what **Phone edits** lists, changes made in the mirror are
+  not carried back, and are lost the next time the track is encoded.
 - **The folder picker runs off the main thread.** `systray` owns the main
   goroutine, so the dialog is opened from a separate one. This is fine on Linux
   and Windows; on macOS some GTK/Cocoa dialog builds insist on the main thread,
@@ -275,5 +312,5 @@ go test ./...
 
 Covers playlist translation across the entry forms and extension sets
 (m4a ↔ opus both ways), the lossless-extension preference rules, codec
-probing, the warnings store and report rendering, and the worker failure
-path.
+probing, the warnings store and report rendering, the worker failure path, the
+FLAC tag rewrite, and the rules for merging phone edits.

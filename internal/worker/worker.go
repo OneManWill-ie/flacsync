@@ -16,6 +16,7 @@ import (
 	"flacsync/internal/job"
 	"flacsync/internal/media"
 	"flacsync/internal/paths"
+	"flacsync/internal/phonesync"
 	"flacsync/internal/playlist"
 	"flacsync/internal/state"
 	"flacsync/internal/transcode"
@@ -31,6 +32,7 @@ type Pool struct {
 	state  *state.State
 	hashes *playlist.HashStore
 	logger *log.Logger
+	phone  *phonesync.Syncer
 
 	tool       transcode.Tool
 	writeCover bool
@@ -54,7 +56,7 @@ type flight struct {
 // New builds a pool sized by cfg.Workers. The encoder is resolved by the
 // caller so a missing binary is reported before any job is queued, rather
 // than failing once per track.
-func New(cfg config.Config, tool transcode.Tool, st *state.State, hashes *playlist.HashStore, logger *log.Logger) *Pool {
+func New(cfg config.Config, tool transcode.Tool, st *state.State, hashes *playlist.HashStore, phone *phonesync.Syncer, logger *log.Logger) *Pool {
 	// "auto" only writes the sidecar when the encoder cannot embed artwork,
 	// so switching to opusenc silently stops littering the mirror.
 	writeCover := cfg.CoverArt == "folder" ||
@@ -65,6 +67,7 @@ func New(cfg config.Config, tool transcode.Tool, st *state.State, hashes *playli
 		state:      st,
 		hashes:     hashes,
 		logger:     logger,
+		phone:      phone,
 		tool:       tool,
 		writeCover: writeCover,
 		jobs:       make(chan job.Job, queueDepth),
@@ -203,12 +206,45 @@ func (p *Pool) handle(ctx context.Context, j job.Job) error {
 	case job.Translate:
 		return playlist.Translate(j.Src, j.Dst, p.mapping(j.Direction), p.hashes)
 
+	case job.Sync:
+		defer p.phone.Lock(j.Dst)()
+		if !paths.Exists(j.Src) || !paths.Exists(j.Dst) {
+			return nil // gone since it was queued; its own job handles that
+		}
+		return p.phone.Sync(j.Src, j.Dst)
+
+	case job.Salvage:
+		return p.salvage(j)
+
 	default:
 		return errors.New("unknown job kind")
 	}
 }
 
+// salvage takes what the phone changed out of a conflict copy, which would
+// otherwise be pruned as an orphan.
+func (p *Pool) salvage(j job.Job) error {
+	original, ok := paths.ConflictOriginal(j.Dst)
+	if !ok || !paths.Exists(j.Dst) {
+		return nil
+	}
+	defer p.phone.Lock(original)()
+	done, err := p.phone.Salvage(j.Src, j.Dst)
+	if err != nil || !done {
+		return err
+	}
+	return p.remove(j)
+}
+
 func (p *Pool) convert(ctx context.Context, j job.Job) error {
+	defer p.phone.Lock(j.Dst)()
+
+	// The mirror file is about to be replaced: save what the phone changed.
+	if err := p.phone.BeforeConvert(j.Src, j.Dst); err != nil {
+		return err
+	}
+	source := phonesync.StampOf(j.Src)
+
 	if err := transcode.Convert(ctx, transcode.Options{
 		Tool:        p.tool,
 		FFmpegPath:  p.cfg.FFmpegPath,
@@ -219,6 +255,7 @@ func (p *Pool) convert(ctx context.Context, j job.Job) error {
 	}); err != nil {
 		return err
 	}
+	p.phone.Converted(j.Src, j.Dst, source)
 
 	if !p.writeCover {
 		return nil
@@ -234,6 +271,10 @@ func (p *Pool) convert(ctx context.Context, j job.Job) error {
 // remove deletes a mirrored file and tidies up what it leaves behind, so a
 // deleted album does not leave an empty folder tree on the phone.
 func (p *Pool) remove(j job.Job) error {
+	if j.Kind == job.Delete {
+		defer p.phone.Lock(j.Dst)()
+		p.phone.Drop(j.Dst)
+	}
 	if err := os.Remove(j.Dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

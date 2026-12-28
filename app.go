@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/sqweek/dialog"
 
@@ -15,6 +16,7 @@ import (
 	"flacsync/internal/job"
 	"flacsync/internal/media"
 	"flacsync/internal/paths"
+	"flacsync/internal/phonesync"
 	"flacsync/internal/playlist"
 	"flacsync/internal/scanner"
 	"flacsync/internal/state"
@@ -38,6 +40,7 @@ type App struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	rescan  chan struct{}
+	phone   *phonesync.Syncer // set for as long as the pipeline runs
 }
 
 // Config returns a copy of the live configuration.
@@ -76,8 +79,11 @@ func (a *App) Start() {
 	done := make(chan struct{})
 	rescan := make(chan struct{}, 1)
 
+	phone := phonesync.Open(cfg.LosslessDir, cfg.LossyDir, cfg.PhoneTags,
+		filepath.Dir(a.cfgPath), cfg.PhoneSync, a.logger)
+
 	a.mu.Lock()
-	a.cancel, a.done, a.rescan = cancel, done, rescan
+	a.cancel, a.done, a.rescan, a.phone = cancel, done, rescan, phone
 	a.mu.Unlock()
 
 	go func() {
@@ -125,6 +131,30 @@ func (a *App) TogglePause() bool {
 	return paused
 }
 
+// TogglePhoneSync switches writing phone edits into the lossless library on or
+// off, remembers the choice and returns it. Turning it on rescans, which picks
+// up the edits that were waiting.
+func (a *App) TogglePhoneSync() bool {
+	a.mu.Lock()
+	a.cfg.PhoneSync = !a.cfg.PhoneSync
+	cfg, path, phone := a.cfg, a.cfgPath, a.phone
+	a.mu.Unlock()
+
+	phone.SetWrite(cfg.PhoneSync)
+	if cfg.Complete() {
+		if err := cfg.Save(path); err != nil {
+			a.logger.Printf("save config: %v", err)
+		}
+	}
+	if cfg.PhoneSync {
+		a.logger.Print("phone edits will be copied into the lossless library")
+		a.Rescan()
+	} else {
+		a.logger.Print("the lossless library will not be changed")
+	}
+	return cfg.PhoneSync
+}
+
 // Rescan asks the running pipeline for a full diff. It never blocks: if a
 // rescan is already pending, this one is folded into it.
 func (a *App) Rescan() {
@@ -144,9 +174,15 @@ func (a *App) Rescan() {
 
 // run is the pipeline: pool, watcher, initial scan, then the event loop.
 func (a *App) run(ctx context.Context, cfg config.Config, tool transcode.Tool, rescan <-chan struct{}) {
-	pool := worker.New(cfg, tool, a.st, a.hashes, a.logger)
+	phone := a.phone
+	defer phone.Flush() // after the workers have finished
+
+	pool := worker.New(cfg, tool, a.st, a.hashes, phone, a.logger)
 	pool.Start(ctx)
 	defer pool.Wait()
+
+	flush := time.NewTicker(5 * time.Second)
+	defer flush.Stop()
 
 	w, err := watcher.New(cfg, a.logger)
 	if err != nil {
@@ -167,6 +203,9 @@ func (a *App) run(ctx context.Context, cfg config.Config, tool transcode.Tool, r
 		select {
 		case <-ctx.Done():
 			return
+
+		case <-flush.C:
+			phone.Flush()
 
 		case <-rescan:
 			a.fullScan(ctx, cfg, pool)
@@ -190,13 +229,13 @@ func (a *App) run(ctx context.Context, cfg config.Config, tool transcode.Tool, r
 }
 
 func (a *App) fullScan(ctx context.Context, cfg config.Config, pool *worker.Pool) {
-	res, err := scanner.Scan(ctx, cfg)
+	res, err := scanner.Scan(ctx, cfg, a.phone)
 	if err != nil {
 		a.logger.Printf("scan: %v", err)
 		return
 	}
-	a.logger.Printf("scan: %d to convert, %d to prune, %d playlists, %d skipped",
-		res.Stats.Converts, res.Stats.Deletes, res.Stats.Playlists, len(res.Skipped))
+	a.logger.Printf("scan: %d to convert, %d to prune, %d playlists, %d to check for phone edits, %d skipped",
+		res.Stats.Converts, res.Stats.Deletes, res.Stats.Playlists, res.Stats.Syncs, len(res.Skipped))
 
 	// Refresh the tray warnings: this scan's findings replace the previous
 	// scan's, while job failures keep their own entries.
@@ -243,6 +282,9 @@ func (a *App) losslessJobs(ctx context.Context, cfg config.Config, path string) 
 	if mirror, ok := goneFolder(cfg.LosslessDir, cfg.LossyDir, path); ok {
 		return orphanJobs(cfg, mirror)
 	}
+	if media.IsLyrics(path) {
+		return a.lyricsJobs(cfg, path)
+	}
 	if !media.IsLossless(path) {
 		return nil
 	}
@@ -267,6 +309,10 @@ func (a *App) losslessJobs(ctx context.Context, cfg config.Config, path string) 
 	if media.PreferredSource(cfg.LosslessDir, path) != path {
 		return nil
 	}
+	// The event may be our own: phone edits being written into the source.
+	if paths.Exists(dst) && a.phone.UpToDate(path, dst) {
+		return nil
+	}
 
 	// A lossy file wearing a lossless extension must not be re-encoded; say
 	// so instead of silently adding another lossy generation.
@@ -276,6 +322,31 @@ func (a *App) losslessJobs(ctx context.Context, cfg config.Config, path string) 
 		return nil
 	}
 	return []job.Job{{Kind: job.Convert, Src: path, Dst: dst, Root: cfg.LossyDir}}
+}
+
+// lyricsJobs: a lyrics file changed in the library, so bring the mirror copy
+// of the track it belongs to in line.
+func (a *App) lyricsJobs(cfg config.Config, path string) []job.Job {
+	for _, ext := range media.Lossless {
+		track := paths.SwapExt(path, filepath.Ext(path), ext)
+		if !paths.Exists(track) {
+			continue
+		}
+		dst, err := media.OpusPath(cfg.LosslessDir, cfg.LossyDir, track)
+		if err != nil || !paths.Exists(dst) {
+			return nil
+		}
+		return a.syncJobs(cfg, track, dst)
+	}
+	return nil
+}
+
+// syncJobs queues a check for phone edits if there could be any.
+func (a *App) syncJobs(cfg config.Config, src, opus string) []job.Job {
+	if !a.phone.Changed(src, opus) {
+		return nil
+	}
+	return []job.Job{{Kind: job.Sync, Src: src, Dst: opus, Root: cfg.LossyDir}}
 }
 
 // goneFolder reports whether path, under root, was a folder that has since been
@@ -327,14 +398,27 @@ func (a *App) missingJobs(ctx context.Context, cfg config.Config, dir string) []
 	return jobs
 }
 
-// lossyJobs handles tampering with the mirror: a deleted .opus whose source
-// still exists is re-encoded, and an .opus with no source is pruned.
+// lossyJobs handles changes to the mirror: a deleted .opus whose source still
+// exists is re-encoded, an .opus with no source is pruned, and edits to one
+// that stays - or to its lyrics - are checked for something to carry back.
 func (a *App) lossyJobs(ctx context.Context, cfg config.Config, path string) []job.Job {
 	if sources, ok := goneFolder(cfg.LossyDir, cfg.LosslessDir, path); ok {
 		return a.missingJobs(ctx, cfg, sources)
 	}
+	if media.IsLyrics(path) {
+		opus := paths.SwapExt(path, filepath.Ext(path), media.OpusExt)
+		if src, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, opus); ok && paths.Exists(opus) {
+			return a.syncJobs(cfg, src, opus)
+		}
+		return nil
+	}
 	if !media.IsOpus(path) {
 		return nil
+	}
+	if original, ok := paths.ConflictOriginal(path); ok && paths.Exists(path) && a.phone != nil {
+		if src, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, original); ok {
+			return []job.Job{{Kind: job.Salvage, Src: src, Dst: path, Root: cfg.LossyDir}}
+		}
 	}
 	src, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, path)
 
@@ -343,6 +427,8 @@ func (a *App) lossyJobs(ctx context.Context, cfg config.Config, path string) []j
 		return []job.Job{{Kind: job.Delete, Dst: path, Root: cfg.LossyDir}}
 	case ok && !paths.Exists(path):
 		return []job.Job{{Kind: job.Convert, Src: src, Dst: path, Root: cfg.LossyDir}}
+	case ok:
+		return a.syncJobs(cfg, src, path)
 	}
 	return nil
 }
@@ -414,6 +500,7 @@ func (a *App) Settings() {
 	}
 
 	a.mu.Lock()
+	cfg.PhoneSync = a.cfg.PhoneSync // may have been toggled while picking
 	a.cfg = cfg
 	path := a.cfgPath
 	a.mu.Unlock()

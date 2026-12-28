@@ -21,6 +21,13 @@ const OpusExt = ".opus"
 // folder), the first entry in this list wins, so the FLAC drives the mirror.
 var Lossless = []string{".flac", ".m4a", ".aiff", ".aif", ".wav", ".ape", ".wv", ".tta"}
 
+// LyricExts are the lyrics files that sit beside a track under the same name.
+// They are kept the same in the library and the mirror.
+var LyricExts = []string{".lrc", ".elrc", ".txt"}
+
+// IsLyrics reports whether path has one of the lyrics file extensions.
+func IsLyrics(p string) bool { return hasExt(p, LyricExts) }
+
 // IsLossless reports whether path has one of the source audio extensions.
 func IsLossless(p string) bool { return hasExt(p, Lossless) }
 

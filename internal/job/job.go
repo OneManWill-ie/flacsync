@@ -14,6 +14,12 @@ const (
 	Delete
 	// Translate rewrites the playlist at Src into Dst for the other library.
 	Translate
+	// Sync carries phone edits in Dst, and in the lyrics files beside it,
+	// back to Src.
+	Sync
+	// Salvage does the same for Dst, a Syncthing conflict copy of a mirror
+	// file, and then removes it.
+	Salvage
 )
 
 func (k Kind) String() string {
@@ -24,6 +30,10 @@ func (k Kind) String() string {
 		return "delete"
 	case Translate:
 		return "translate"
+	case Sync:
+		return "sync"
+	case Salvage:
+		return "salvage"
 	default:
 		return "unknown"
 	}

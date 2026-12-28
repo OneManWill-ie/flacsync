@@ -17,7 +17,7 @@ import (
 // A source retagged while it is being converted must be converted again.
 func TestResubmitWhileRunningRunsAgain(t *testing.T) {
 	st := state.New()
-	pool := New(config.Config{Workers: 2}, transcode.Opusenc, st, playlist.NewHashStore(), log.New(io.Discard, "", 0))
+	pool := New(config.Config{Workers: 2}, transcode.Opusenc, st, playlist.NewHashStore(), nil, log.New(io.Discard, "", 0))
 
 	runs := make(chan struct{}, 10)
 	release := make(chan struct{})

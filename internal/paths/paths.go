@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -58,6 +59,24 @@ func SwapExt(p, from, to string) string {
 // HasExt reports whether p ends in ext, ignoring case.
 func HasExt(p, ext string) bool {
 	return strings.EqualFold(filepath.Ext(p), ext)
+}
+
+// conflictName matches the name Syncthing gives the older of two versions of a
+// file changed on both sides.
+var conflictName = regexp.MustCompile(`\.sync-conflict-\d{8}-\d{6}(-[A-Z0-9]+)?(\.[^./\\]*)?$`)
+
+// ConflictOriginal returns the file a Syncthing conflict copy is a copy of; ok
+// is false for any other path.
+func ConflictOriginal(p string) (string, bool) {
+	m := conflictName.FindStringSubmatchIndex(p)
+	if m == nil {
+		return "", false
+	}
+	original := p[:m[0]]
+	if m[4] >= 0 {
+		original += p[m[4]:m[5]]
+	}
+	return original, true
 }
 
 // IsTemp reports whether a file name is scratch output that must never enter

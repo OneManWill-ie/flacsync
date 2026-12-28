@@ -14,6 +14,7 @@ import (
 	"flacsync/internal/job"
 	"flacsync/internal/media"
 	"flacsync/internal/paths"
+	"flacsync/internal/phonesync"
 	"flacsync/internal/playlist"
 	"flacsync/internal/transcode"
 )
@@ -28,6 +29,7 @@ type Stats struct {
 	Converts  int
 	Deletes   int
 	Playlists int
+	Syncs     int // tracks to check for phone edits
 }
 
 // Skipped is a file that looks like a lossless source by extension but does
@@ -48,14 +50,14 @@ type Result struct {
 
 // Scan walks all four roots and returns the jobs needed to bring the mirror
 // back in line with the source.
-func Scan(ctx context.Context, cfg config.Config) (Result, error) {
+func Scan(ctx context.Context, cfg config.Config, phone *phonesync.Syncer) (Result, error) {
 	if err := cfg.Validate(); err != nil {
 		return Result{}, err
 	}
 
 	var res Result
 
-	audio, skipped, err := scanAudio(ctx, cfg, &res.Stats)
+	audio, skipped, err := scanAudio(ctx, cfg, phone, &res.Stats)
 	if err != nil {
 		return res, err
 	}
@@ -76,7 +78,7 @@ func Scan(ctx context.Context, cfg config.Config) (Result, error) {
 // files whose source is gone are queued for pruning. Files that merely have a
 // lossless extension but hold lossy audio are reported instead, never
 // converted.
-func scanAudio(ctx context.Context, cfg config.Config, stats *Stats) ([]job.Job, []Skipped, error) {
+func scanAudio(ctx context.Context, cfg config.Config, phone *phonesync.Syncer, stats *Stats) ([]job.Job, []Skipped, error) {
 	var jobs []job.Job
 	var skipped []Skipped
 
@@ -104,9 +106,13 @@ func scanAudio(ctx context.Context, cfg config.Config, stats *Stats) ([]job.Job,
 			// never converted
 		case err != nil:
 			return nil
-		case src.ModTime().After(out.ModTime()):
+		case phone.Stale(p, dst, src.ModTime(), out.ModTime()):
 			// source re-tagged or replaced since the last conversion
 		default:
+			if phone.Changed(p, dst) {
+				jobs = append(jobs, job.Job{Kind: job.Sync, Src: p, Dst: dst, Root: cfg.LossyDir})
+				stats.Syncs++
+			}
 			return nil
 		}
 
@@ -129,6 +135,14 @@ func scanAudio(ctx context.Context, cfg config.Config, stats *Stats) ([]job.Job,
 		}
 		if _, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, p); ok {
 			return nil
+		}
+		// A conflict copy may hold phone edits; take them out before it goes.
+		if original, ok := paths.ConflictOriginal(p); ok {
+			if src, ok := media.SourcePath(cfg.LosslessDir, cfg.LossyDir, original); ok && phone != nil {
+				jobs = append(jobs, job.Job{Kind: job.Salvage, Src: src, Dst: p, Root: cfg.LossyDir})
+				stats.Syncs++
+				return nil
+			}
 		}
 		jobs = append(jobs, job.Job{Kind: job.Delete, Dst: p, Root: cfg.LossyDir})
 		stats.Deletes++

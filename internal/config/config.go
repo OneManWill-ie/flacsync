@@ -39,6 +39,19 @@ type Config struct {
 	// CoverArt is "auto", "folder" or "none" and controls the cover.jpg
 	// sidecar. "auto" writes one only when the encoder cannot embed artwork.
 	CoverArt string `json:"cover_art"`
+
+	// PhoneSync allows edits made on the phone - the tags named in PhoneTags
+	// and lyrics files - to be written into the lossless library. Off, the
+	// library is only ever read.
+	PhoneSync bool     `json:"phone_sync"`
+	PhoneTags []string `json:"phone_tags"`
+}
+
+// defaultPhoneTags are the tags a phone player is expected to edit: ratings,
+// translated titles, and lyrics under their usual names.
+func defaultPhoneTags() []string {
+	return []string{"RATING", "TRANSLATEDTITLE",
+		"LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "SYNCEDLYRICS", "SYNCED LYRICS"}
 }
 
 // Default returns tuning defaults with empty paths.
@@ -51,6 +64,7 @@ func Default() Config {
 		FFmpegPath:  "ffmpeg",
 		OpusencPath: "opusenc",
 		CoverArt:    "auto",
+		PhoneTags:   defaultPhoneTags(),
 	}
 }
 
@@ -170,6 +184,9 @@ func (c *Config) normalise() {
 	}
 	if c.FFmpegPath == "" {
 		c.FFmpegPath = "ffmpeg"
+	}
+	if c.PhoneTags == nil {
+		c.PhoneTags = defaultPhoneTags()
 	}
 	if c.OpusencPath == "" {
 		c.OpusencPath = "opusenc"
