@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"flacsync/internal/config"
@@ -63,6 +64,12 @@ func Scan(ctx context.Context, cfg config.Config, phone *phonesync.Syncer) (Resu
 	}
 	res.Jobs = append(res.Jobs, audio...)
 	res.Skipped = skipped
+
+	pictures, err := scanPictures(cfg, phone, &res.Stats)
+	if err != nil {
+		return res, err
+	}
+	res.Jobs = append(res.Jobs, pictures...)
 
 	lists, err := scanPlaylists(cfg, &res.Stats)
 	if err != nil {
@@ -150,6 +157,38 @@ func scanAudio(ctx context.Context, cfg config.Config, phone *phonesync.Syncer, 
 	})
 
 	return jobs, skipped, err
+}
+
+// scanPictures queues the artist pictures, on either side, that are not yet in
+// step with their counterpart.
+func scanPictures(cfg config.Config, phone *phonesync.Syncer, stats *Stats) ([]job.Job, error) {
+	var jobs []job.Job
+	seen := make(map[string]bool)
+
+	for _, root := range []string{cfg.LosslessDir, cfg.LossyDir} {
+		err := paths.WalkFiles(root, func(p string, _ fs.DirEntry) error {
+			if !media.IsPicture(p) {
+				return nil
+			}
+			rel, err := paths.Rel(root, p)
+			if err != nil || seen[strings.ToLower(rel)] {
+				return nil
+			}
+			seen[strings.ToLower(rel)] = true
+
+			src := filepath.Join(cfg.LosslessDir, rel)
+			dst := filepath.Join(cfg.LossyDir, rel)
+			if phone.PictureChanged(src, dst) {
+				jobs = append(jobs, job.Job{Kind: job.Picture, Src: src, Dst: dst, Root: cfg.LossyDir})
+				stats.Syncs++
+			}
+			return nil
+		})
+		if err != nil {
+			return jobs, err
+		}
+	}
+	return jobs, nil
 }
 
 // scanPlaylists diffs the two playlist folders in both directions. Whichever

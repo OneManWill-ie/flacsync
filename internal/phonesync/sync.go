@@ -1,5 +1,6 @@
 // Package phonesync carries what was changed on the phone - a few tags in the
-// Opus files and the lyrics files beside them - back to the lossless library.
+// Opus files, the lyrics files beside them and the artist pictures - back to the
+// lossless library.
 //
 // Three rules bound it. Nothing in the lossless library is ever deleted. It is
 // only written while the user has switched that on. And whatever is replaced is
@@ -478,10 +479,14 @@ func (s *Syncer) Drop(opus string) {
 			s.logger.Printf("phone sync: %v", err)
 		}
 	}
+	s.forget(opus)
+}
+
+func (s *Syncer) forget(mirrored string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.tracks[s.key(opus)]; ok {
-		delete(s.tracks, s.key(opus))
+	if _, ok := s.tracks[s.key(mirrored)]; ok {
+		delete(s.tracks, s.key(mirrored))
 		s.dirty = true
 	}
 }

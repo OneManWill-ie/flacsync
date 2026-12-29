@@ -24,7 +24,7 @@ are deliberate.
 - `internal/paths` is the single source of truth for root-to-root path mapping and ignore rules (`.tmp`, `~`, Syncthing scratch, `.stfolder`). Reuse `paths.IsTemp`/`paths.SkipDir` instead of re-listing scratch names.
 - `internal/phonesync` is the only code that writes into the lossless library. It must never delete there, writes only while `phone_sync` is on, and saves what it replaces under `replaced/` beside `config.json`. Every conversion must go through `BeforeConvert` / `Converted` under `Lock`, or phone edits are lost and the three-way merge has no base. `internal/tags` rewrites FLAC comments natively and verifies the audio before renaming.
 - `internal/media` owns the lossless extension list (`Lossless`), the Opus-twin path mapping, and the rule for which format wins when two share a twin. Add a new format there, not as `.flac`/`.m4a` special cases in `app.go` or the scanner.
-- Every write stages as `<dst>.tmp` then renames into place; mirror deletes prune empty dirs and orphan `cover.jpg`s. The scanner and watcher assume this, so new write paths must do the same.
+- Every write stages as `<dst>.tmp` then renames into place; mirror deletes prune empty dirs, orphan `cover.jpg`s and the artist pictures (`media.IsPicture`) of folders left without music. The scanner and watcher assume this, so new write paths must do the same.
 
 ## Invariants that will bite
 

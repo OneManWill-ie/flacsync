@@ -6,10 +6,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"flacsync/internal/config"
 	"flacsync/internal/job"
+	"flacsync/internal/phonesync"
 	"flacsync/internal/state"
 	"flacsync/internal/watcher"
 )
@@ -62,5 +64,45 @@ func TestJobsForMissingLibraryRootDeletesNothing(t *testing.T) {
 		if len(jobs) != 0 {
 			t.Fatalf("%s: jobs = %v, want none", path, jobs)
 		}
+	}
+}
+
+func TestJobsForPictures(t *testing.T) {
+	base := t.TempDir()
+	cfg := config.Config{LosslessDir: filepath.Join(base, "lossless"), LossyDir: filepath.Join(base, "lossy")}
+	quiet := log.New(io.Discard, "", 0)
+	a := &App{st: state.New(), logger: quiet,
+		phone: phonesync.Open(cfg.LosslessDir, cfg.LossyDir, nil, filepath.Join(base, "state"), false, quiet)}
+	mustWrite(t, filepath.Join(cfg.LosslessDir, "Artist", "song.flac"))
+	mustWrite(t, filepath.Join(cfg.LossyDir, "Artist", "song.opus"))
+
+	// kinds reports the jobs for an event on rel under one of the two roots.
+	kinds := func(root watcher.Root, rel string) []job.Kind {
+		dir := cfg.LosslessDir
+		if root == watcher.RootLossy {
+			dir = cfg.LossyDir
+		}
+		var out []job.Kind
+		for _, j := range a.jobsFor(context.Background(), cfg, watcher.Event{Root: root, Path: filepath.Join(dir, rel)}) {
+			out = append(out, j.Kind)
+		}
+		return out
+	}
+
+	logo := filepath.Join("Artist", "logo.png")
+	mustWrite(t, filepath.Join(cfg.LosslessDir, logo))
+	if got := kinds(watcher.RootLossless, logo); !slices.Equal(got, []job.Kind{job.Picture}) {
+		t.Fatalf("picture added to the library: %v", got)
+	}
+	icon := filepath.Join("Artist", "icon.png")
+	mustWrite(t, filepath.Join(cfg.LossyDir, icon))
+	if got := kinds(watcher.RootLossy, icon); !slices.Equal(got, []job.Kind{job.Picture}) {
+		t.Fatalf("picture added on the phone: %v", got)
+	}
+
+	// A mirror folder holding only pictures goes when its library folder does.
+	mustWrite(t, filepath.Join(cfg.LossyDir, "Left", "logo.png"))
+	if got := kinds(watcher.RootLossless, "Left"); !slices.Equal(got, []job.Kind{job.Picture}) {
+		t.Fatalf("folder with only pictures left: %v", got)
 	}
 }

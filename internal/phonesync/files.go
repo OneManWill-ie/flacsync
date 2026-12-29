@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"flacsync/internal/media"
+	"flacsync/internal/paths"
 )
 
 // syncFiles keeps the lyrics files beside a track the same on both sides.
@@ -103,6 +104,87 @@ func (s *Syncer) syncFile(srcFile, mirFile, base string) (string, error) {
 	}
 	s.logger.Printf("phone sync: copied %s into the library", srcFile)
 	return hashOf(theirs), nil
+}
+
+// An artist picture belongs to a folder, not a track. It is copied into the
+// mirror once the mirror folder holds music, and leaves it when neither the
+// mirror folder nor the library folder does. In between - a conversion or a
+// prune still to come - it is left alone. The agreed hash is remembered under
+// the mirror picture's path, which no track can have.
+type pictureAction int
+
+const (
+	pictureWait pictureAction = iota
+	pictureSync
+	pictureRemove
+)
+
+func pictureState(src, mir string) pictureAction {
+	library := paths.HasFile(filepath.Dir(src), media.IsLossless)
+	mirror := paths.HasFile(filepath.Dir(mir), media.IsOpus)
+	switch {
+	case library && mirror && media.IsPicture(mir):
+		return pictureSync
+	case !library && !mirror:
+		return pictureRemove
+	}
+	return pictureWait
+}
+
+// PictureChanged reports whether SyncPicture may have something to do.
+func (s *Syncer) PictureChanged(src, mir string) bool {
+	if s == nil {
+		return false
+	}
+	t, known := s.get(mir)
+	switch pictureState(src, mir) {
+	case pictureRemove:
+		return known || paths.Exists(mir)
+	case pictureWait:
+		return false
+	}
+	ours, haveOurs, err := readOptional(src)
+	if err != nil {
+		return true // let the job report it
+	}
+	theirs, haveTheirs, err := readOptional(mir)
+	if err != nil {
+		return true
+	}
+	if !haveOurs && !haveTheirs {
+		return known
+	}
+	return !haveOurs || !haveTheirs || !bytes.Equal(ours, theirs) || t.Files[""] != hashOf(ours)
+}
+
+// SyncPicture brings an artist picture and its mirror copy together. It locks
+// the picture itself.
+func (s *Syncer) SyncPicture(src, mir string) error {
+	if s == nil {
+		return nil
+	}
+	defer s.Lock(mir)()
+
+	t, _ := s.get(mir)
+	base := t.Files[""]
+	var err error
+	switch pictureState(src, mir) {
+	case pictureWait:
+		return nil
+	case pictureRemove:
+		if err = s.removeMirrored(mir); err == nil || os.IsNotExist(err) {
+			base, err = "", nil
+		}
+	default:
+		base, err = s.syncFile(src, mir, base)
+	}
+
+	if base == "" {
+		s.forget(mir)
+	} else {
+		s.put(mir, track{Files: map[string]string{"": base}})
+	}
+	return err
 }
 
 // removeMirrored deletes a mirror-side companion file, keeping a copy.

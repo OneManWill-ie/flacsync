@@ -139,6 +139,19 @@ func Exists(p string) bool {
 	return err == nil
 }
 
+// HasFile reports whether match accepts any file in dir or below it.
+func HasFile(dir string, match func(string) bool) bool {
+	found := false
+	_ = WalkFiles(dir, func(p string, _ fs.DirEntry) error {
+		if !match(p) {
+			return nil
+		}
+		found = true
+		return fs.SkipAll
+	})
+	return found
+}
+
 // WalkFiles calls fn for every regular file under root, skipping the
 // directories and scratch files the engine ignores. Unreadable subtrees are
 // stepped over rather than aborting the walk.

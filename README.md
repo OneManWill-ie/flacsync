@@ -229,6 +229,21 @@ already in the library are copied to the mirror either way.
 - While the switch is off, a track that is retagged on the PC is still encoded
   again; the phone's unsaved values for it go to `replaced/`.
 
+**Artist pictures.** Images named `logo`, `clearlogo`, `icon` or `artist`,
+ending `.png`, `.webp`, `.jpg` or `.jpeg` (any capitals), are copied from any
+folder of the library that holds music to the same folder of the mirror. Other
+images, `folder.jpg` among them, are not copied.
+
+- Adding, changing or deleting one in the library does the same in the mirror.
+  A folder gets its pictures once a track in it, or below it, has been converted.
+- One saved or changed on the phone is carried back like a lyrics file: only
+  while **Copy phone edits to lossless** is ticked, and what it replaces goes to
+  `replaced/`. One deleted on the phone is put back.
+- When a mirror folder's music is gone its pictures go too, saved to
+  `replaced/` first, so they never keep an empty folder alive. The library's own
+  copies are not touched.
+- Playlist pictures are not copied.
+
 **Loop prevention.** Every playlist the engine writes has its SHA256 recorded,
 along with the source it was translated from. When a watcher event arrives, the
 file is hashed and compared: a match means this is our own write coming back
@@ -297,8 +312,9 @@ forever. Normalise names once on the desktop side instead.
   history yet, only a source newer than its Opus file is.
 - **The mirror is derived state, not a second library.** Delete an `.opus` whose
   source still exists and it is re-encoded; add one with no source and it is
-  pruned. Apart from what **Phone edits** lists, changes made in the mirror are
-  not carried back, and are lost the next time the track is encoded.
+  pruned. Apart from what **Phone edits** and **Artist pictures** list, changes
+  made in the mirror are not carried back, and are lost the next time the track
+  is encoded.
 - **The folder picker runs off the main thread.** `systray` owns the main
   goroutine, so the dialog is opened from a separate one. This is fine on Linux
   and Windows; on macOS some GTK/Cocoa dialog builds insist on the main thread,
@@ -313,4 +329,5 @@ go test ./...
 Covers playlist translation across the entry forms and extension sets
 (m4a ↔ opus both ways), the lossless-extension preference rules, codec
 probing, the warnings store and report rendering, the worker failure path, the
-FLAC tag rewrite, and the rules for merging phone edits.
+FLAC tag rewrite, the rules for merging phone edits, and the copying and
+pruning of artist pictures.

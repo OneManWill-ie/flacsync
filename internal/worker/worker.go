@@ -6,6 +6,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -216,6 +217,12 @@ func (p *Pool) handle(ctx context.Context, j job.Job) error {
 	case job.Salvage:
 		return p.salvage(j)
 
+	case job.Picture:
+		if err := p.phone.SyncPicture(j.Src, j.Dst); err != nil {
+			return err
+		}
+		return paths.PruneEmptyDirs(filepath.Dir(j.Dst), j.Root)
+
 	default:
 		return errors.New("unknown job kind")
 	}
@@ -256,6 +263,7 @@ func (p *Pool) convert(ctx context.Context, j job.Job) error {
 		return err
 	}
 	p.phone.Converted(j.Src, j.Dst, source)
+	p.syncPictures(filepath.Dir(j.Src))
 
 	if !p.writeCover {
 		return nil
@@ -281,8 +289,86 @@ func (p *Pool) remove(j job.Job) error {
 	p.hashes.Forget(j.Dst)
 
 	dir := filepath.Dir(j.Dst)
+	if j.Root == p.cfg.LossyDir {
+		p.removeOrphanPictures(dir) // first, or they keep cover.jpg alive
+	}
 	removeOrphanArt(dir)
 	return paths.PruneEmptyDirs(dir, j.Root)
+}
+
+// syncPictures handles the artist pictures of a folder that has just gained a
+// mirrored track, and of the folders above it: they can only be copied once the
+// mirror folder holds music.
+func (p *Pool) syncPictures(dir string) {
+	for ; paths.Under(p.cfg.LosslessDir, dir); dir = filepath.Dir(dir) {
+		rel, err := paths.Rel(p.cfg.LosslessDir, dir)
+		if err != nil {
+			return
+		}
+		mirror := filepath.Join(p.cfg.LossyDir, rel)
+
+		names := make(map[string]bool) // on either side
+		for _, side := range []string{dir, mirror} {
+			entries, _ := os.ReadDir(side)
+			for _, e := range entries {
+				if !e.IsDir() && media.IsPicture(e.Name()) {
+					names[e.Name()] = true
+				}
+			}
+		}
+		for name := range names {
+			p.syncPicture(filepath.Join(dir, name), filepath.Join(mirror, name))
+		}
+		if rel == "." {
+			return
+		}
+	}
+}
+
+// removeOrphanPictures takes the artist pictures out of dir and the mirror
+// folders above it that no longer have any music, so they can be pruned.
+func (p *Pool) removeOrphanPictures(dir string) {
+	for ; paths.Under(p.cfg.LossyDir, dir); dir = filepath.Dir(dir) {
+		rel, err := paths.Rel(p.cfg.LossyDir, dir)
+		if err != nil || rel == "." {
+			return
+		}
+		library := filepath.Join(p.cfg.LosslessDir, rel)
+		if paths.HasFile(dir, media.IsOpus) || paths.HasFile(library, media.IsLossless) {
+			return
+		}
+
+		var found []string
+		_ = paths.WalkFiles(dir, func(path string, _ fs.DirEntry) error {
+			original := path
+			if o, ok := paths.ConflictOriginal(path); ok {
+				original = o
+			}
+			if media.IsPicture(original) {
+				found = append(found, path)
+			}
+			return nil
+		})
+		for _, path := range found {
+			sub, err := paths.Rel(dir, path)
+			if err != nil {
+				continue
+			}
+			p.syncPicture(filepath.Join(library, sub), path)
+			if parent := filepath.Dir(path); parent != dir {
+				_ = paths.PruneEmptyDirs(parent, dir)
+			}
+		}
+	}
+}
+
+// syncPicture is SyncPicture for a picture handled alongside another job: a
+// failure is reported against the picture, not the job.
+func (p *Pool) syncPicture(src, mirror string) {
+	if err := p.phone.SyncPicture(src, mirror); err != nil {
+		p.logger.Printf("picture %s: %v", src, err)
+		p.state.Warn(state.WarnJob, src, oneLine(err.Error()))
+	}
 }
 
 // removeOrphanArt deletes a cover image once the last track beside it is gone.

@@ -5,6 +5,7 @@ package media
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"flacsync/internal/paths"
@@ -27,6 +28,23 @@ var LyricExts = []string{".lrc", ".elrc", ".txt"}
 
 // IsLyrics reports whether path has one of the lyrics file extensions.
 func IsLyrics(p string) bool { return hasExt(p, LyricExts) }
+
+// Artist pictures are the images with these names, in any folder. Like lyrics
+// files they are kept the same in the library and the mirror.
+var (
+	pictureNames = []string{"logo", "clearlogo", "icon", "artist"}
+	pictureExts  = []string{".png", ".webp", ".jpg", ".jpeg"}
+)
+
+// IsPicture reports whether path is an artist picture.
+func IsPicture(p string) bool {
+	if !hasExt(p, pictureExts) {
+		return false
+	}
+	name := filepath.Base(p)
+	name = strings.TrimSuffix(name, filepath.Ext(name))
+	return slices.ContainsFunc(pictureNames, func(n string) bool { return strings.EqualFold(n, name) })
+}
 
 // IsLossless reports whether path has one of the source audio extensions.
 func IsLossless(p string) bool { return hasExt(p, Lossless) }

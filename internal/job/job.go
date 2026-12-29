@@ -20,6 +20,8 @@ const (
 	// Salvage does the same for Dst, a Syncthing conflict copy of a mirror
 	// file, and then removes it.
 	Salvage
+	// Picture keeps the artist picture Src and its mirror copy Dst together.
+	Picture
 )
 
 func (k Kind) String() string {
@@ -34,6 +36,8 @@ func (k Kind) String() string {
 		return "sync"
 	case Salvage:
 		return "salvage"
+	case Picture:
+		return "picture"
 	default:
 		return "unknown"
 	}

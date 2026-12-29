@@ -280,10 +280,13 @@ func (a *App) jobsFor(ctx context.Context, cfg config.Config, ev watcher.Event) 
 // source vanished, so drop its Opus twin unless another format still owns it.
 func (a *App) losslessJobs(ctx context.Context, cfg config.Config, path string) []job.Job {
 	if mirror, ok := goneFolder(cfg.LosslessDir, cfg.LossyDir, path); ok {
-		return orphanJobs(cfg, mirror)
+		return a.orphanJobs(cfg, mirror)
 	}
 	if media.IsLyrics(path) {
 		return a.lyricsJobs(cfg, path)
+	}
+	if media.IsPicture(path) {
+		return a.pictureJobs(cfg, cfg.LosslessDir, path)
 	}
 	if !media.IsLossless(path) {
 		return nil
@@ -341,6 +344,21 @@ func (a *App) lyricsJobs(cfg config.Config, path string) []job.Job {
 	return nil
 }
 
+// pictureJobs: an artist picture changed under root, one of the two audio
+// libraries.
+func (a *App) pictureJobs(cfg config.Config, root, path string) []job.Job {
+	rel, err := paths.Rel(root, path)
+	if err != nil {
+		return nil
+	}
+	src := filepath.Join(cfg.LosslessDir, rel)
+	dst := filepath.Join(cfg.LossyDir, rel)
+	if !a.phone.PictureChanged(src, dst) {
+		return nil
+	}
+	return []job.Job{{Kind: job.Picture, Src: src, Dst: dst, Root: cfg.LossyDir}}
+}
+
 // syncJobs queues a check for phone edits if there could be any.
 func (a *App) syncJobs(cfg config.Config, src, opus string) []job.Job {
 	if !a.phone.Changed(src, opus) {
@@ -369,9 +387,13 @@ func isDir(p string) bool {
 }
 
 // orphanJobs prunes every mirrored file under dir whose source is gone.
-func orphanJobs(cfg config.Config, dir string) []job.Job {
+func (a *App) orphanJobs(cfg config.Config, dir string) []job.Job {
 	var jobs []job.Job
 	_ = paths.WalkFiles(dir, func(p string, _ fs.DirEntry) error {
+		if media.IsPicture(p) {
+			jobs = append(jobs, a.pictureJobs(cfg, cfg.LossyDir, p)...)
+			return nil
+		}
 		if !media.IsOpus(p) {
 			return nil
 		}
@@ -411,6 +433,9 @@ func (a *App) lossyJobs(ctx context.Context, cfg config.Config, path string) []j
 			return a.syncJobs(cfg, src, opus)
 		}
 		return nil
+	}
+	if media.IsPicture(path) {
+		return a.pictureJobs(cfg, cfg.LossyDir, path)
 	}
 	if !media.IsOpus(path) {
 		return nil
