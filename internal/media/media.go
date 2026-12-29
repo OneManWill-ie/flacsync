@@ -29,8 +29,9 @@ var LyricExts = []string{".lrc", ".elrc", ".txt"}
 // IsLyrics reports whether path has one of the lyrics file extensions.
 func IsLyrics(p string) bool { return hasExt(p, LyricExts) }
 
-// Artist pictures are the images with these names, in any folder. Like lyrics
-// files they are kept the same in the library and the mirror.
+// Artist pictures are the images with these names, in any folder, numbered or
+// not (logo2). Like lyrics files they are kept the same in the library and the
+// mirror.
 var (
 	pictureNames = []string{"logo", "clearlogo", "icon", "artist"}
 	pictureExts  = []string{".png", ".webp", ".jpg", ".jpeg"}
@@ -43,6 +44,7 @@ func IsPicture(p string) bool {
 	}
 	name := filepath.Base(p)
 	name = strings.TrimSuffix(name, filepath.Ext(name))
+	name = strings.TrimRight(name, "0123456789")
 	return slices.ContainsFunc(pictureNames, func(n string) bool { return strings.EqualFold(n, name) })
 }
 

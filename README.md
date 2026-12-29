@@ -229,10 +229,11 @@ already in the library are copied to the mirror either way.
 - While the switch is off, a track that is retagged on the PC is still encoded
   again; the phone's unsaved values for it go to `replaced/`.
 
-**Artist pictures.** Images named `logo`, `clearlogo`, `icon` or `artist`,
-ending `.png`, `.webp`, `.jpg` or `.jpeg` (any capitals), are copied from any
-folder of the library that holds music to the same folder of the mirror. Other
-images, `folder.jpg` among them, are not copied.
+**Artist pictures.** Images named `logo`, `clearlogo`, `icon` or `artist`, with
+or without a number after the name (`logo2`, `logo3`), ending `.png`, `.webp`,
+`.jpg` or `.jpeg` (any capitals), are copied from any folder of the library that
+holds music to the same folder of the mirror. Other images, `folder.jpg` and
+`logo_2` among them, are not copied.
 
 - Adding, changing or deleting one in the library does the same in the mirror.
   A folder gets its pictures once a track in it, or below it, has been converted.

@@ -106,3 +106,25 @@ func TestOpusPathKeepsSameNamedSongsApart(t *testing.T) {
 		t.Fatalf("same-named songs collapsed to %q", gotFirst)
 	}
 }
+
+func TestIsPicture(t *testing.T) {
+	for name, want := range map[string]bool{
+		"logo.png":       true,
+		"Logo.PNG":       true,
+		"logo2.png":      true,
+		"LOGO12.webp":    true,
+		"clearlogo3.jpg": true,
+		"icon2.jpeg":     true,
+		"artist4.png":    true,
+		"folder.jpg":     false,
+		"logo_2.png":     false,
+		"logo-icon.png":  false,
+		"2logo.png":      false,
+		"2.png":          false,
+		"logo2.gif":      false,
+	} {
+		if got := IsPicture(filepath.Join("Artist", name)); got != want {
+			t.Errorf("IsPicture(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
